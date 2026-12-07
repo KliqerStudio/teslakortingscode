@@ -1481,10 +1481,15 @@ class GlassDashboardCard extends HTMLElement {
       btn.addEventListener("click", () => this.answerDecision(btn.dataset.decAnswer, btn.dataset.decOption, this._decisions.drafts[btn.dataset.decAnswer] || "")));
     this.shadowRoot.querySelectorAll("[data-dec-toggle]").forEach(btn =>
       btn.addEventListener("click", () => {
+        // Toggle in place (no re-render), so focus lands in the box within the same tap.
         const id = btn.dataset.decToggle;
-        this._decisions.open = this._decisions.open === id ? "" : id;
-        this.render();
-        if (this._decisions.open) this.shadowRoot.querySelector("[data-dec-input]")?.focus();
+        const d = this._decisions;
+        d.open = d.open === id ? "" : id;
+        this.shadowRoot.querySelectorAll("[data-dec-box]").forEach(box =>
+          box.classList.toggle("hidden", box.dataset.decBox !== d.open));
+        if (d.open) {
+          [...this.shadowRoot.querySelectorAll("[data-dec-input]")].find(i => i.dataset.decInput === id)?.focus();
+        }
       }));
     this.shadowRoot.querySelectorAll("[data-dec-input]").forEach(input => {
       input.addEventListener("input", () => { this._decisions.drafts[input.dataset.decInput] = input.value; });
@@ -2363,10 +2368,10 @@ class GlassDashboardCard extends HTMLElement {
         ${item.options.map(o => `<button class="dec-btn ${kind(o)}" data-dec-answer="${uid}" data-dec-option="${this.esc(o)}" ${busy ? "disabled" : ""}>${this.esc(o)}</button>`).join("")}
         <button class="dec-btn ghost" data-dec-toggle="${uid}" ${busy ? "disabled" : ""}><ha-icon icon="mdi:comment-text-outline"></ha-icon>Comment</button>
       </div>
-      ${open ? `<div class="dec-comment">
-        <textarea data-dec-input="${uid}" rows="2" placeholder="Type your answer or a comment for ${this.esc(item.bot)}…">${this.esc(d.drafts[item.uid] || "")}</textarea>
+      <div class="dec-comment ${open ? "" : "hidden"}" data-dec-box="${uid}">
+        <textarea data-dec-input="${uid}" rows="2" aria-label="Answer or comment" placeholder="Type your answer or a comment for ${this.esc(item.bot)}…">${this.esc(d.drafts[item.uid] || "")}</textarea>
         <button class="dec-btn yes" data-dec-send="${uid}" ${busy ? "disabled" : ""}>Send</button>
-      </div>` : ""}`}
+      </div>`}
     </div>`;
   }
 
@@ -2673,12 +2678,13 @@ button{font:inherit;color:inherit;border:0;text-align:inherit;cursor:pointer;bac
 .dec-btn.ghost{background:transparent}
 .dec-btn:disabled{opacity:.5}
 .dec-comment{display:flex;gap:7px;align-items:stretch}
+.dec-comment.hidden{display:none}
 .dec-comment textarea{flex:1;min-height:44px;resize:vertical;font:inherit;font-size:14px;color:#fff;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:10px 12px;outline:none}
 .dec-comment textarea:focus{border-color:rgba(167,139,250,.7)}
 .dec-comment textarea::placeholder{color:rgba(255,255,255,.45)}
 /* Tesla lock */
 .tc-tags{display:flex;align-items:center;gap:6px}
-.tag-lock{display:inline-flex;align-items:center;gap:5px;text-transform:none}
+.tc-tags .tag.tag-lock{display:inline-flex;align-items:center;gap:5px;text-transform:none}
 .tag-lock ha-icon{--mdc-icon-size:13px}
 .tag-lock.warn{min-height:32px;color:#fecaca;background:rgba(248,113,113,.18);border:1px solid rgba(248,113,113,.4)!important;font-weight:700}
 
