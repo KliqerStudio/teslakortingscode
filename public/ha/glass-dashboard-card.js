@@ -2343,11 +2343,13 @@ class GlassDashboardCard extends HTMLElement {
     return `<section class="gl block dec-card">
       <div class="dec-head">
         <div class="slbl" style="margin:0">Decisions · Rakazo</div>
-        <span class="dec-count ${n ? "has" : ""}">${n ? `${n} open` : "All clear"}</span>
+        <span class="dec-count ${n ? "has" : ""}">${n ? `${n} open` : this._config?.decisions_note ? "Not connected" : "All clear"}</span>
       </div>
+      ${this._config?.decisions_note ? `<div class="dec-flash warn">${this.esc(this._config.decisions_note)}</div>` : ""}
       ${d.flash ? `<div class="dec-flash">${this.esc(d.flash)}</div>` : ""}
       ${d.error ? `<div class="dec-flash warn">${this.esc(d.error)}</div>` : ""}
       ${n ? d.items.map(item => this.decisionItem(item)).join("")
+          : this._config?.decisions_note ? ""
           : `<div class="personal-empty compact"><ha-icon icon="mdi:check-decagram-outline"></ha-icon><b>Nothing waiting on you</b><span>New decisions from your Rakazo bots appear here.</span></div>`}
     </section>`;
   }
