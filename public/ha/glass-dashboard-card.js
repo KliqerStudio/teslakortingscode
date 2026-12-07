@@ -47,10 +47,10 @@ class GlassDashboardCard extends HTMLElement {
       utilityLights: ["light.toilet","light.hallway_door","switch.night_light"],
       // Scenes shown per room tab. Only scenes that exist in Home Assistant are rendered.
       scenes: {
-        liv:  ["scene.couch_on","scene.couch_normal","scene.couch_color","scene.couch_off"],
+        liv:  ["scene.couch_on","scene.couch_off","scene.couch_normal","scene.couch_color"],
         bed:  ["scene.closet_on","scene.closet_off"],
-        game: ["scene.game_on","scene.desk_on","scene.ceiling_on","scene.game_off","scene.desk_off","scene.ceiling_off","scene.office_cam_on","scene.office_cam_off"],
-        util: ["scene.bathroom_on","scene.bathroom_off","scene.on","scene.color","scene.off"],
+        game: ["scene.game_on","scene.game_off","scene.desk_on","scene.desk_off","scene.ceiling_on","scene.ceiling_off","scene.office_cam_on","scene.office_cam_off"],
+        util: ["scene.bathroom_on","scene.bathroom_off","scene.on","scene.off","scene.color"],
       },
       livingTemp:     "sensor.living_room_sensor_temperature",
       livingHumidity: "sensor.living_room_sensor_humidity",
