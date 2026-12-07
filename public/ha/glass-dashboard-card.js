@@ -3176,6 +3176,21 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .c-swatch{width:28px;height:28px}
 .scene-item{min-height:52px}
 .sc-name{font-size:15px}
+/* v2 refinements: lighter nested tiles, one colour for "on", real switch sizes */
+.room{background:rgba(255,255,255,.07);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
+.room:hover{background:rgba(255,255,255,.11)}
+.room.on{background:rgba(251,191,36,.16)}
+.rp-hero>.slbl{display:none}
+.sw{width:46px;height:28px;border-radius:14px;background:rgba(255,255,255,.18)}
+.sw::after{top:3px;left:3px;width:22px;height:22px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.big-toggle.on{background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.34)!important;box-shadow:none}
+.big-toggle.on .bt-label{color:var(--t1)}
+.big-toggle.on .sw{background:#f59e0b}
+.big-toggle.on .sw::after{left:21px}
+.lisw{width:46px;height:28px;border-radius:14px;background:rgba(255,255,255,.18)}
+.lisw::after{top:3px;left:3px;width:22px;height:22px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.light-item.on .lisw{background:#f59e0b}
+.light-item.on .lisw::after{left:21px}
 `; }
 }
 
