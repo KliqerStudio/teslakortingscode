@@ -26,7 +26,8 @@ class GlassDashboardCard extends HTMLElement {
     this._energy = { prefs: null, stats: {}, period: "day", loadedAt: {}, loading: false, loadingPeriods: new Set() };
     this._energyRate = 0.29; // €/kWh — change to match your contract
     this._agenda = { events: [], loading: false, loadedAt: 0, calendarsKey: "" };
-    this._worldCup = { matches: [], groups: [], featured: null, loading: false, loadedAt: 0, error: "" };
+    // Decisions inbox (a Home Assistant to-do list that Rakazo fills)
+    this._decisions = { items: [], loading: false, loadedAt: 0, stateKey: "", error: "", sending: new Set(), drafts: {}, open: "", flash: "" };
     // Presence detection
     this._presence = {
       stream: null, video: null, canvas: null, ctx: null,
@@ -44,6 +45,13 @@ class GlassDashboardCard extends HTMLElement {
         "light.plafond","light.desk_lamp","light.desk_led_strip","light.led_strip_4",
       ],
       utilityLights: ["light.toilet","light.hallway_door","switch.night_light"],
+      // Scenes shown per room tab. Only scenes that exist in Home Assistant are rendered.
+      scenes: {
+        liv:  ["scene.couch_on","scene.couch_normal","scene.couch_color","scene.couch_off"],
+        bed:  ["scene.closet_on","scene.closet_off"],
+        game: ["scene.game_on","scene.desk_on","scene.game_off","scene.desk_off"],
+        util: ["scene.bathroom_on","scene.bathroom_off"],
+      },
       livingTemp:     "sensor.living_room_sensor_temperature",
       livingHumidity: "sensor.living_room_sensor_humidity",
       livingAir:      "sensor.living_room_sensor_air_quality",
@@ -59,6 +67,7 @@ class GlassDashboardCard extends HTMLElement {
       teslaRange:     "sensor.model_3_battery_range",
       teslaLocation:  "device_tracker.model_3_location",
       teslaSentry:    "switch.model_3_sentry_mode",
+      teslaLock:      "lock.model_3_lock",
       teslaInsideTemp:"sensor.model_3_inside_temperature",
       teslaChargeCable:"binary_sensor.model_3_charge_cable",
       teslaChargeState:"sensor.model_3_charging",
@@ -81,24 +90,34 @@ class GlassDashboardCard extends HTMLElement {
       archerDown:     "sensor.archer_ax55_download_speed",
       archerUp:       "sensor.archer_ax55_upload_speed",
       archerWan:      "binary_sensor.archer_ax55_wan_status",
+      decisions:      "todo.rakazo_decisions",
     };
   }
 
-  setConfig(config) { this._config = config || {}; }
+  setConfig(config) {
+    this._config = config || {};
+    // Optional overrides from the dashboard YAML, so IDs and prices are not hard-coded here.
+    if (this._config.entities && typeof this._config.entities === "object") {
+      Object.assign(this.entities, this._config.entities);
+    }
+    const rate = Number(this._config.energy_rate);
+    if (Number.isFinite(rate) && rate > 0) this._energyRate = rate;
+  }
 
   connectedCallback() {
+    if (!this._touchBound) {
+      this._touchBound = true;
+      this.shadowRoot.addEventListener("pointerdown", () => { this._presence.lastMotion = Date.now(); }, { passive: true, capture: true });
+    }
     if (!this._camTimer) {
       this._camTimer = window.setInterval(() => this.updateCamera(), 5000);
-    }
-    if (!this._wcTimer) {
-      this._wcTimer = window.setInterval(() => this.loadWorldCup(), 120000);
     }
   }
 
   disconnectedCallback() {
     if (this._timer)    { window.clearInterval(this._timer);    this._timer    = null; }
     if (this._camTimer) { window.clearInterval(this._camTimer); this._camTimer = null; }
-    if (this._wcTimer)  { window.clearInterval(this._wcTimer);  this._wcTimer  = null; }
+    if (this._idleTimer) { window.clearInterval(this._idleTimer); this._idleTimer = null; }
     if (this._noticeTimer) window.clearTimeout(this._noticeTimer);
     this._audioCtx?.close?.();
     this._audioCtx = null;
@@ -111,7 +130,7 @@ class GlassDashboardCard extends HTMLElement {
     this.loadHistory();
     this.loadEnergy();
     this.loadAgenda();
-    this.loadWorldCup();
+    this.loadDecisions();
     // Only re-render when relevant entity states actually changed.
     // This prevents the Tesla image (and everything else) from flickering
     // every time HA sends ANY state update (which can be every few seconds).
@@ -134,7 +153,7 @@ class GlassDashboardCard extends HTMLElement {
       e.livingTemp, e.livingHumidity, e.livingAir, e.livingPm25,
       e.bedTemp, e.bedHumidity, e.bedAir, e.bedPm25, e.weather, e.sun,
       e.teslaClimate, e.teslaBattery, e.teslaRange, e.teslaLocation,
-      e.teslaSentry, e.teslaInsideTemp,
+      e.teslaSentry, e.teslaInsideTemp, e.teslaLock, e.decisions,
       e.teslaChargeCable, e.teslaChargeState, e.teslaChargeRate,
       e.teslaChargePower, e.teslaChargeTime, e.teslaChargeSwitch,
       e.spotify, e.spotifySpeaker, e.tv, e.petFeederCamera,
@@ -609,38 +628,80 @@ class GlassDashboardCard extends HTMLElement {
     }
   }
 
-  async loadWorldCup(force = false) {
-    if (this._worldCup.loading) return;
-    if (!force && this._worldCup.loadedAt && Date.now() - this._worldCup.loadedAt < 120000) return;
-    this._worldCup.loading = true;
-    this._worldCup.error = "";
+  // ── Decisions inbox ──────────────────────────────────────────────────────────
+  async loadDecisions(force = false) {
+    const entity = this.entities.decisions;
+    const st = entity && this._hass?.states?.[entity];
+    if (!st || !this._hass?.callWS) {
+      if (this._decisions.items.length) { this._decisions.items = []; this.render(); }
+      return;
+    }
+    const key = `${st.state}|${st.last_updated}`;
+    const d = this._decisions;
+    if (d.loading) return;
+    if (!force && d.stateKey === key && Date.now() - d.loadedAt < 60000) return;
+    d.loading = true;
     try {
-      const url = `${this.remoteBase()}/api/worldcup${force ? `?t=${Date.now()}` : ""}`;
-      const resp = await fetch(url, {
-        cache: "no-store",
-        mode: "cors",
-        headers: { Accept: "application/json" },
-      });
-      if (!resp.ok) throw new Error(`World Cup feed returned ${resp.status}`);
-      const data = await resp.json();
-      this._worldCup = {
-        matches: Array.isArray(data?.matches) ? data.matches : [],
-        groups: Array.isArray(data?.groups) ? data.groups : [],
-        featured: data?.featured || null,
-        loading: false,
-        loadedAt: Date.now(),
-        error: "",
-      };
-      this.render();
+      const res = await this._hass.callWS({ type: "todo/item/list", entity_id: entity });
+      const items = (res?.items || []).filter(i => i.status !== "completed").map(i => this.parseDecision(i));
+      const changed = JSON.stringify(items) !== JSON.stringify(d.items) || d.error;
+      d.items = items; d.error = ""; d.loadedAt = Date.now(); d.stateKey = key; d.loading = false;
+      if (changed) this.render();
     } catch (err) {
-      console.warn("[GlassDash] World Cup load failed:", err);
-      this._worldCup = {
-        ...this._worldCup,
-        loading: false,
-        loadedAt: Date.now(),
-        error: String(err?.message || err || "Could not load World Cup data."),
-      };
+      console.warn("[GlassDash] Decisions load failed:", err);
+      d.loading = false; d.loadedAt = Date.now(); d.stateKey = key;
+      d.error = String(err?.message || err || "Could not load decisions.");
+    }
+  }
+  parseDecision(item) {
+    const raw = String(item.description || "");
+    let meta = null;
+    if (raw.trim().startsWith("{")) { try { meta = JSON.parse(raw); } catch (e) { meta = null; } }
+    const m = meta && typeof meta === "object" ? meta : {};
+    const options = Array.isArray(m.options) && m.options.length
+      ? m.options.slice(0, 4).map(o => String(o).slice(0, 60))
+      : ["Accept", "Reject"];
+    return {
+      uid: String(item.uid || item.summary || ""),
+      title: String(item.summary || "Decision"),
+      detail: String(meta ? (m.detail || "") : raw),
+      recommend: String(m.recommend || ""),
+      bot: String(m.bot || "Rakazo"),
+      ref: String(m.id || ""),
+      options,
+      meta: m,
+    };
+  }
+  decisionsOpenCount() { return this._decisions.items.length; }
+  async answerDecision(uid, answer, comment = "") {
+    const d = this._decisions;
+    const item = d.items.find(i => i.uid === uid);
+    if (!item || d.sending.has(uid) || this._config?.decisions_readonly) return;
+    const text = String(comment || "").trim();
+    if (!answer && !text) return;
+    d.sending.add(uid);
+    this.render();
+    try {
+      const record = { ...item.meta, title: item.title, answer: answer || "Comment", comment: text, answered_at: new Date().toISOString(), answered_via: "home-assistant" };
+      await this.service("todo", "update_item", {
+        entity_id: this.entities.decisions,
+        item: uid,
+        status: "completed",
+        description: JSON.stringify(record),
+      });
+      delete d.drafts[uid];
+      d.open = "";
+      d.items = d.items.filter(i => i.uid !== uid);
+      d.flash = `Answered: ${answer || "comment sent"}`;
+      window.setTimeout(() => { if (d.flash) { d.flash = ""; this.render(); } }, 6000);
+    } catch (err) {
+      console.warn("[GlassDash] Decision answer failed:", err);
+      d.flash = `Could not save the answer: ${String(err?.message || err || "unknown error")}`;
+    } finally {
+      d.sending.delete(uid);
+      d.loadedAt = 0;
       this.render();
+      this.loadDecisions(true);
     }
   }
 
@@ -759,40 +820,6 @@ class GlassDashboardCard extends HTMLElement {
       .map(s => s.entity_id)
       .sort()
       .slice(0, 8);
-  }
-  wcStatusLabel(match) {
-    const state = String(match?.state || "");
-    if (state === "in") return match?.clock || "Live";
-    if (state === "post") return "Final";
-    if (match?.kickoffLocal) {
-      const dt = new Date(match.kickoffLocal);
-      return dt.toLocaleString("en-GB", {
-        weekday: "short",
-        hour: "2-digit",
-        minute: "2-digit",
-        timeZone: "Europe/Amsterdam",
-      });
-    }
-    return match?.status || "Scheduled";
-  }
-  wcScore(match, side) {
-    const team = match?.teams?.find(t => t.side === side) || match?.teams?.[side === "home" ? 0 : 1];
-    return team?.score ?? "-";
-  }
-  wcTeam(match, side) {
-    const team = match?.teams?.find(t => t.side === side) || match?.teams?.[side === "home" ? 0 : 1];
-    return team?.short || team?.name || "--";
-  }
-  wcStatIcon(label) {
-    const text = String(label || "").toLowerCase();
-    if (text.includes("possession")) return "mdi:chart-donut";
-    if (text.includes("shot")) return "mdi:target";
-    if (text.includes("foul")) return "mdi:whistle";
-    if (text.includes("corner")) return "mdi:flag-outline";
-    if (text.includes("offside")) return "mdi:run-fast";
-    if (text.includes("save")) return "mdi:hand-back-right-outline";
-    if (text.includes("pass")) return "mdi:swap-horizontal";
-    return "mdi:soccer";
   }
   aqLabel(val) {
     const n = Number(val);
@@ -1053,7 +1080,8 @@ class GlassDashboardCard extends HTMLElement {
   async startPresenceDetection() {
     this._presence.started = true;
     if (!navigator.mediaDevices?.getUserMedia) {
-      console.warn("[GlassDash] getUserMedia not available");
+      console.warn("[GlassDash] getUserMedia not available (needs HTTPS) — camera presence is off");
+      this._startTouchIdle();
       return;
     }
     try {
@@ -1093,7 +1121,19 @@ class GlassDashboardCard extends HTMLElement {
       console.log("[GlassDash] Presence detection active — video:", video.videoWidth, "x", video.videoHeight);
     } catch (e) {
       console.warn("[GlassDash] Camera unavailable:", e.name, e.message);
+      this._startTouchIdle();
     }
+  }
+
+  // Opt-in fallback: without a camera, dim after N minutes without a touch.
+  // Enable with `idle_fallback_minutes: 10` in the card config; off by default.
+  _startTouchIdle() {
+    const mins = Number(this._config?.idle_fallback_minutes);
+    if (!(mins > 0) || this._idleTimer) return;
+    this._idleTimer = window.setInterval(() => {
+      const p = this._presence;
+      if (!p.dimmed && Date.now() - p.lastMotion > mins * 60 * 1000) this._sleepScreen();
+    }, 15000);
   }
 
   _checkMotion() {
@@ -1261,6 +1301,8 @@ class GlassDashboardCard extends HTMLElement {
   // ── Main Render ───────────────────────────────────────────────────────────────
   render() {
     if (!this._hass) return;
+    if (this.shadowRoot.activeElement?.matches?.("[data-dec-input]")) { this._renderPending = true; return; }
+    this._renderPending = false;
     if (this._skipNextSave) this._skipNextSave = false;
     else this._saveScroll();
     const e = this.entities;
@@ -1326,8 +1368,7 @@ class GlassDashboardCard extends HTMLElement {
       ${this.tab("game", "mdi:gamepad-variant-outline","Game Room")}
       ${this.tab("toon", "mdi:cat",                   "Toon's Room")}
       ${this.tab("util", "mdi:home-floor-1",          "Utility")}
-      ${this.tab("me",   "mdi:account-circle-outline","Me")}
-      ${this.tab("wc",   "mdi:soccer",                "World Cup")}
+      ${this.tab("me",   "mdi:account-circle-outline","Me", this.decisionsOpenCount())}
     </div>
     <div class="tabs-right">
       <button class="fs-btn" data-action="sleep" title="Sleep screen">
@@ -1385,7 +1426,6 @@ class GlassDashboardCard extends HTMLElement {
   ${this.toonPage(camSrc)}
   ${this.roomPage("util","Utility","Toilet · Hallway/Door",e.utilityLights)}
   ${this.personalPage()}
-  ${this.worldCupPage()}
 </div>
 <div class="presence-overlay ${this._presence.dimmed ? "dimmed" : ""}" data-action="presence-wake">
   <div class="presence-clock">
@@ -1433,6 +1473,31 @@ class GlassDashboardCard extends HTMLElement {
       btn.addEventListener("click", () => this.toggleEntity(btn.dataset.entity)));
 
     this.shadowRoot.querySelector("[data-action='all-off']")?.addEventListener("click", () => this.turnOffAll());
+    this.shadowRoot.querySelectorAll("[data-scene]").forEach(btn =>
+      btn.addEventListener("click", () => this.activateScene(btn.dataset.scene)));
+
+    // Decisions: option buttons, comment box, send
+    this.shadowRoot.querySelectorAll("[data-dec-answer]").forEach(btn =>
+      btn.addEventListener("click", () => this.answerDecision(btn.dataset.decAnswer, btn.dataset.decOption, this._decisions.drafts[btn.dataset.decAnswer] || "")));
+    this.shadowRoot.querySelectorAll("[data-dec-toggle]").forEach(btn =>
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.decToggle;
+        this._decisions.open = this._decisions.open === id ? "" : id;
+        this.render();
+        if (this._decisions.open) this.shadowRoot.querySelector("[data-dec-input]")?.focus();
+      }));
+    this.shadowRoot.querySelectorAll("[data-dec-input]").forEach(input => {
+      input.addEventListener("input", () => { this._decisions.drafts[input.dataset.decInput] = input.value; });
+      // Re-render late, so a tap on Send still lands on the button that is on screen.
+      input.addEventListener("blur", () => window.setTimeout(() => { if (this._renderPending) this.render(); }, 300));
+    });
+    this.shadowRoot.querySelectorAll("[data-dec-send]").forEach(btn =>
+      btn.addEventListener("click", () => this.answerDecision(btn.dataset.decSend, "", this._decisions.drafts[btn.dataset.decSend] || "")));
+
+    this.shadowRoot.querySelector("[data-action='tesla-lock']")?.addEventListener("click", async () => {
+      try { await this.service("lock", "lock", { entity_id: this.entities.teslaLock }); }
+      catch (err) { console.warn("[GlassDash] Tesla lock failed:", err); this.handleTeslaCommandError(err); }
+    });
 
     // Brightness sliders — debounced, stop propagation so toggle doesn't fire
     const slideTimers = {};
@@ -1523,11 +1588,6 @@ class GlassDashboardCard extends HTMLElement {
       this.loadForecast();
       this.render();
     });
-    this.shadowRoot.querySelector("[data-action='worldcup-refresh']")?.addEventListener("click", () => {
-      this._worldCup.loadedAt = 0;
-      this.loadWorldCup(true);
-      this.render();
-    });
 
     // Energy period tabs
     this.shadowRoot.querySelectorAll("[data-energy-period]").forEach(btn =>
@@ -1552,9 +1612,9 @@ class GlassDashboardCard extends HTMLElement {
   }
 
   // ── Component Builders ────────────────────────────────────────────────────────
-  tab(id, icon, label) {
-    return `<button class="tab ${this._tab===id?"active":""}" data-tab="${id}">
-      <ha-icon icon="${icon}"></ha-icon>${label}
+  tab(id, icon, label, badge = 0) {
+    return `<button class="tab ${this._tab===id?"active":""}" data-tab="${id}" aria-label="${label}${badge ? `, ${badge} open decisions` : ""}">
+      <ha-icon icon="${icon}"></ha-icon>${label}${badge ? `<span class="tab-badge">${badge}</span>` : ""}
     </button>`;
   }
 
@@ -1876,7 +1936,10 @@ class GlassDashboardCard extends HTMLElement {
             <div class="tc-name">Model 3</div>
             <div class="tc-sub">Tesla</div>
           </div>
-          <div class="tag">${tag}</div>
+          <div class="tc-tags">
+            ${this.teslaLockPill()}
+            <div class="tag">${this.esc(tag)}</div>
+          </div>
         </div>
         <div class="tc-img-wrap">
           <div class="tc-glow"></div>
@@ -1920,10 +1983,10 @@ class GlassDashboardCard extends HTMLElement {
       </div>
       ${this._notice ? `<div class="tc-notice">
         <div>
-          <b>${this._notice.title}</b>
-          <span>${this._notice.body}</span>
+          <b>${this.esc(this._notice.title)}</b>
+          <span>${this.esc(this._notice.body)}</span>
         </div>
-        ${this._notice.action ? `<button class="tc-notice-action" data-notice-url="${this._notice.action.url}">${this._notice.action.label}</button>` : ""}
+        ${this._notice.action ? `<button class="tc-notice-action" data-notice-url="${this.esc(this._notice.action.url)}">${this.esc(this._notice.action.label)}</button>` : ""}
       </div>` : ""}
       <div class="tc-btns">
         ${this.teslaButton("climate", clim.icon,                  clim.label, clim.active, clim.mode)}
@@ -1932,6 +1995,14 @@ class GlassDashboardCard extends HTMLElement {
     </section>`;
   }
 
+  teslaLockPill() {
+    const st = this.st(this.entities.teslaLock, "");
+    if (!["locked", "unlocked", "locking", "unlocking"].includes(st)) return "";
+    const locked = st === "locked" || st === "locking";
+    return locked
+      ? `<div class="tag tag-lock"><ha-icon icon="mdi:lock"></ha-icon>Locked</div>`
+      : `<button class="tag tag-lock warn" data-action="tesla-lock" aria-label="Car is unlocked. Tap to lock."><ha-icon icon="mdi:lock-open-variant"></ha-icon>Unlocked · tap to lock</button>`;
+  }
   teslaButton(action, icon, label, on, mode = "") {
     return `<button class="tb ${on?"on":""} ${mode ? `tb-${mode}` : ""}" data-tesla="${action}">
       <ha-icon icon="${icon}"></ha-icon><span>${label}</span>
@@ -1947,11 +2018,11 @@ class GlassDashboardCard extends HTMLElement {
     const spkOn  = ["playing","paused","on"].includes(spkSt);
     const spkLbl = this.niceState(e.spotifySpeaker, "Idle");
     return `<section class="gl sp2">
-      ${pic ? `<img class="sp-art" src="${pic}" alt="album">` : `<div class="sp-art sp-art-empty"><ha-icon icon="mdi:spotify"></ha-icon></div>`}
+      ${pic ? `<img class="sp-art" src="${this.esc(pic)}" alt="album">` : `<div class="sp-art sp-art-empty"><ha-icon icon="mdi:spotify"></ha-icon></div>`}
       <div class="sp-body">
-        <div class="sp-track">${title||(active?"Playing":"Spotify")}</div>
-        <div class="sp-artist">${artist||(active?"Unknown artist":"Nothing playing")}</div>
-        ${album?`<div class="sp-album">${album}</div>`:""}
+        <div class="sp-track">${this.esc(title||(active?"Playing":"Spotify"))}</div>
+        <div class="sp-artist">${this.esc(artist||(active?"Unknown artist":"Nothing playing"))}</div>
+        ${album?`<div class="sp-album">${this.esc(album)}</div>`:""}
         <div class="sp-prog-wrap">
           <div class="sp-prog-bar"><div class="sp-prog-fill" style="width:${progress}%"></div></div>
           <div class="sp-times"><span>${this.fmtTime(curPos)}</span><span>${this.fmtTime(durSec)}</span></div>
@@ -1994,7 +2065,7 @@ class GlassDashboardCard extends HTMLElement {
       <div class="pulse-grid">
         <div class="pulse-item"><ha-icon icon="mdi:lightbulb-group-outline"></ha-icon><b>${lightsOn}</b><span>lights on</span></div>
         <div class="pulse-item"><ha-icon icon="mdi:food-drumstick-outline"></ha-icon><b>${feederActive ? "Active" : "Standby"}</b><span>pet feeder</span></div>
-        <div class="pulse-item"><ha-icon icon="mdi:download-network-outline"></ha-icon><b>${this.formatRate(e.archerDown)}</b><span>internet</span></div>
+        <div class="pulse-item"><ha-icon icon="mdi:download-network-outline"></ha-icon><b>${this.formatRate(e.archerDown)}</b><span>download now</span></div>
         <div class="pulse-item"><ha-icon icon="mdi:blur"></ha-icon><b>${bestAir}</b><span>air quality</span></div>
       </div>
     </section>`;
@@ -2161,7 +2232,7 @@ class GlassDashboardCard extends HTMLElement {
         <div class="li-left">
           <ha-icon class="li-ico" icon="${icon}"></ha-icon>
           <div>
-            <div class="li-name">${name}</div>
+            <div class="li-name">${this.esc(name)}</div>
             <div class="li-sub">${available ? (on?(bPct!=null?bPct+"%":"On"):"Off") : "Unavailable"}</div>
           </div>
         </div>
@@ -2248,6 +2319,7 @@ class GlassDashboardCard extends HTMLElement {
     return `<div class="page ${this._tab==="me"?"active":""} z1">
       <div class="g2 personal-grid">
         <div class="col">
+          ${this.decisionsSection()}
           ${this.agendaSection()}
         </div>
         <div class="col">
@@ -2258,112 +2330,44 @@ class GlassDashboardCard extends HTMLElement {
     </div>`;
   }
 
-  worldCupPage() {
-    const featured = this._worldCup.featured;
-    const groups = this._worldCup.groups || [];
-    const matches = this._worldCup.matches || [];
-    return `<div class="page ${this._tab==="wc"?"active":""} z1">
-      <div class="g2 personal-grid">
-        <div class="col">
-          <section class="gl wc-card wc-hero">
-            <div class="wc-head">
-              <div>
-                <div class="slbl" style="margin:0">2026 FIFA World Cup</div>
-                <div class="wc-title">${featured?.state === "in" ? "Live Now" : "Match Centre"}</div>
-                <div class="wc-sub">${featured?.status || (this._worldCup.loading ? "Refreshing live data…" : "Live matches, scores, and group tables")}</div>
-              </div>
-              <button class="wc-refresh" data-action="worldcup-refresh" title="Refresh World Cup data">
-                <ha-icon icon="mdi:refresh"></ha-icon>
-              </button>
-            </div>
-            ${featured ? this.worldCupFeatured(featured) : `<div class="personal-empty compact"><ha-icon icon="mdi:soccer"></ha-icon><b>No World Cup match selected</b><span>${this._worldCup.loading ? "Loading the latest tournament feed…" : this.esc(this._worldCup.error || "Live match data is not available right now.")}</span></div>`}
-          </section>
-          <section class="gl wc-card">
-            <div class="slbl">Matches</div>
-            <div class="wc-match-list">
-              ${matches.length
-                ? matches.map(match => this.worldCupMatchRow(match)).join("")
-                : `<div class="personal-empty compact"><ha-icon icon="mdi:calendar-clock-outline"></ha-icon><b>No fixtures loaded</b><span>${this._worldCup.loading ? "Fetching today's schedule…" : this.esc(this._worldCup.error || "Try refreshing again in a moment.")}</span></div>`}
-            </div>
-          </section>
-        </div>
-        <div class="col">
-          <section class="gl wc-card">
-            <div class="slbl">Group Tables</div>
-            <div class="wc-groups">
-              ${groups.length
-                ? groups.map(group => this.worldCupGroup(group)).join("")
-                : `<div class="personal-empty compact"><ha-icon icon="mdi:table-large"></ha-icon><b>Standings unavailable</b><span>${this._worldCup.loading ? "Loading group standings…" : this.esc(this._worldCup.error || "The standings feed did not respond.")}</span></div>`}
-            </div>
-          </section>
-        </div>
+  decisionsSection() {
+    const d = this._decisions;
+    const entity = this.entities.decisions;
+    if (!entity || !this._hass?.states?.[entity]) return "";
+    const n = d.items.length;
+    return `<section class="gl block dec-card">
+      <div class="dec-head">
+        <div class="slbl" style="margin:0">Decisions · Rakazo</div>
+        <span class="dec-count ${n ? "has" : ""}">${n ? `${n} open` : "All clear"}</span>
       </div>
-    </div>`;
-  }
-
-  worldCupFeatured(match) {
-    const stats = Array.isArray(match?.stats) ? match.stats.slice(0, 6) : [];
-    const home = match?.teams?.find(t => t.side === "home") || match?.teams?.[0];
-    const away = match?.teams?.find(t => t.side === "away") || match?.teams?.[1];
-    return `<div class="wc-featured">
-      <div class="wc-scoreline">
-        <div class="wc-team">
-          ${home?.logo ? `<img class="wc-logo" src="${home.logo}" alt="${this.esc(home.name)}">` : `<div class="wc-logo ph">${this.esc((home?.short || "?").slice(0, 3))}</div>`}
-          <div class="wc-team-name">${this.esc(home?.name || "--")}</div>
-        </div>
-        <div class="wc-score-mid">
-          <div class="wc-score">${this.wcScore(match, "home")}<span>:</span>${this.wcScore(match, "away")}</div>
-          <div class="wc-status ${match?.state === "in" ? "live" : ""}">${this.esc(this.wcStatusLabel(match))}</div>
-        </div>
-        <div class="wc-team right">
-          ${away?.logo ? `<img class="wc-logo" src="${away.logo}" alt="${this.esc(away.name)}">` : `<div class="wc-logo ph">${this.esc((away?.short || "?").slice(0, 3))}</div>`}
-          <div class="wc-team-name">${this.esc(away?.name || "--")}</div>
-        </div>
-      </div>
-      <div class="wc-meta">
-        <div><b>${this.esc(match?.phase || "World Cup")}</b><span>Stage</span></div>
-        <div><b>${this.esc(match?.venue || "Venue TBC")}</b><span>Venue</span></div>
-        <div><b>${this.esc(match?.status || "Scheduled")}</b><span>Match status</span></div>
-      </div>
-      ${stats.length ? `<div class="wc-stats">${stats.map(stat => `
-        <div class="wc-stat">
-          <ha-icon icon="${this.wcStatIcon(stat.label)}"></ha-icon>
-          <b>${this.esc(stat.home)}<span>${this.esc(stat.label)}</span>${this.esc(stat.away)}</b>
-        </div>
-      `).join("")}</div>` : `<div class="wc-empty-note">${match?.state === "in" ? "Live stats will appear as the match feed updates." : "Detailed match stats appear automatically once ESPN publishes them for a live game."}</div>`}
-    </div>`;
-  }
-
-  worldCupMatchRow(match) {
-    return `<div class="wc-row ${match?.state === "in" ? "live" : ""}">
-      <div class="wc-row-teams">
-        <div class="wc-row-team">${this.esc(this.wcTeam(match, "home"))}</div>
-        <div class="wc-row-team">${this.esc(this.wcTeam(match, "away"))}</div>
-      </div>
-      <div class="wc-row-score">
-        <b>${this.wcScore(match, "home")} - ${this.wcScore(match, "away")}</b>
-        <span>${this.esc(this.wcStatusLabel(match))}</span>
-      </div>
-    </div>`;
-  }
-
-  worldCupGroup(group) {
-    return `<section class="wc-group">
-      <div class="wc-group-name">${this.esc(group?.name || "Group")}</div>
-      <div class="wc-table">
-        <div class="wc-table-head">
-          <span>Team</span><span>P</span><span>GD</span><span>Pts</span>
-        </div>
-        ${(group?.entries || []).map(team => `
-          <div class="wc-table-row">
-            <span class="team">${this.esc(team.team || "--")}</span>
-            <span>${this.esc(team.played ?? "-")}</span>
-            <span>${this.esc(team.gd ?? "-")}</span>
-            <span class="pts">${this.esc(team.points ?? "-")}</span>
-          </div>
-        `).join("")}
-      </div>
+      ${d.flash ? `<div class="dec-flash">${this.esc(d.flash)}</div>` : ""}
+      ${d.error ? `<div class="dec-flash warn">${this.esc(d.error)}</div>` : ""}
+      ${n ? d.items.map(item => this.decisionItem(item)).join("")
+          : `<div class="personal-empty compact"><ha-icon icon="mdi:check-decagram-outline"></ha-icon><b>Nothing waiting on you</b><span>New decisions from your Rakazo bots appear here.</span></div>`}
     </section>`;
+  }
+  decisionItem(item) {
+    const d = this._decisions;
+    const readonly = Boolean(this._config?.decisions_readonly);
+    const busy = d.sending.has(item.uid);
+    const open = d.open === item.uid;
+    const uid = this.esc(item.uid);
+    const kind = label => /^(deny|reject|decline|no)\b/i.test(label) ? "no" : /^(accept|approve|allow|yes|ok)\b/i.test(label) ? "yes" : "alt";
+    return `<div class="dec-item ${busy ? "busy" : ""}">
+      <div class="dec-meta"><span>${this.esc(item.bot)}</span>${item.ref ? `<span class="dec-ref">${this.esc(item.ref)}</span>` : ""}</div>
+      <div class="dec-title">${this.esc(item.title)}</div>
+      ${item.recommend ? `<div class="dec-rec"><ha-icon icon="mdi:star-four-points-outline"></ha-icon>Recommends: ${this.esc(item.recommend)}</div>` : ""}
+      ${item.detail ? `<div class="dec-detail">${this.esc(item.detail)}</div>` : ""}
+      ${readonly ? `<div class="dec-note">Answer this one in Rakazo. Answering from here is not switched on yet.</div>` : `
+      <div class="dec-actions">
+        ${item.options.map(o => `<button class="dec-btn ${kind(o)}" data-dec-answer="${uid}" data-dec-option="${this.esc(o)}" ${busy ? "disabled" : ""}>${this.esc(o)}</button>`).join("")}
+        <button class="dec-btn ghost" data-dec-toggle="${uid}" ${busy ? "disabled" : ""}><ha-icon icon="mdi:comment-text-outline"></ha-icon>Comment</button>
+      </div>
+      ${open ? `<div class="dec-comment">
+        <textarea data-dec-input="${uid}" rows="2" placeholder="Type your answer or a comment for ${this.esc(item.bot)}…">${this.esc(d.drafts[item.uid] || "")}</textarea>
+        <button class="dec-btn yes" data-dec-send="${uid}" ${busy ? "disabled" : ""}>Send</button>
+      </div>` : ""}`}
+    </div>`;
   }
 
   agendaSection() {
@@ -2453,11 +2457,7 @@ class GlassDashboardCard extends HTMLElement {
 
   roomPage(id, title, sub, entities, temp, humidity, air, pm25) {
     const rk = id==="liv"?"main":id==="bed"?"bedroom":id==="game"?"game":"utility";
-    const sideContent = temp
-      ? `<div class="col">${this.climateDetail(temp,humidity,air,pm25)}</div>`
-      : id === "util"
-        ? `<div class="col">${this.utilityNetwork()}${this.sceneList(title)}</div>`
-        : `<div class="col">${this.sceneList(title)}</div>`;
+    const sideContent = `<div class="col">${id === "util" ? this.utilityNetwork() : ""}${temp ? this.climateDetail(temp,humidity,air,pm25) : ""}${this.sceneList(id, title)}</div>`;
     return `<div class="page ${this._tab===id?"active":""} z1">
       <div class="g2">
         <div class="col">
@@ -2481,12 +2481,30 @@ class GlassDashboardCard extends HTMLElement {
     </div>`;
   }
 
-  sceneList(title) {
+  sceneList(id, title) {
+    const scenes = (this.entities.scenes?.[id] || []).filter(sc => this._hass?.states?.[sc]);
+    if (!scenes.length) return "";
     return `<section class="gl block">
-      <div class="slbl">${title} · Scenes</div>
-      <button class="scene-item"><div class="sc-left"><ha-icon class="sc-ico" icon="mdi:weather-night"></ha-icon><div><div class="sc-name">Calm</div><div class="sc-sub">Dim warm ambient</div></div></div><ha-icon class="chev" icon="mdi:chevron-right"></ha-icon></button>
-      <button class="scene-item"><div class="sc-left"><ha-icon class="sc-ico" icon="mdi:white-balance-sunny"></ha-icon><div><div class="sc-name">Bright</div><div class="sc-sub">Clear working light</div></div></div><ha-icon class="chev" icon="mdi:chevron-right"></ha-icon></button>
+      <div class="slbl">${this.esc(title)} · Scenes</div>
+      <div class="scene-grid">${scenes.map(sc => this.sceneItem(sc)).join("")}</div>
     </section>`;
+  }
+  sceneItem(entity) {
+    const name = this.entityName(entity);
+    const isOff = /\boff\b/i.test(name);
+    const icon = isOff ? "mdi:power" : /colou?r/i.test(name) ? "mdi:palette-outline" : "mdi:lightbulb-on-outline";
+    return `<button class="scene-item ${isOff ? "sc-off" : ""}" data-scene="${this.esc(entity)}" aria-label="Activate scene ${this.esc(name)}">
+      <div class="sc-left"><ha-icon class="sc-ico" icon="${icon}"></ha-icon><div class="sc-name">${this.esc(name)}</div></div>
+      <ha-icon class="chev" icon="mdi:play-circle-outline"></ha-icon>
+    </button>`;
+  }
+  async activateScene(entity) {
+    try {
+      await this.service("scene", "turn_on", { entity_id: entity });
+    } catch (err) {
+      console.warn("[GlassDash] scene failed:", entity, err);
+      this.showNotice("Scene failed", String(err?.message || err || "Home Assistant could not run the scene."));
+    }
   }
 
   toonPage(camSrc) {
@@ -2535,7 +2553,7 @@ class GlassDashboardCard extends HTMLElement {
               <button class="cam-btn" data-action="cam-refresh"><ha-icon icon="mdi:refresh"></ha-icon> Refresh</button>
             </div>
             <div class="cam-wrap">
-              <img class="cam-feed" ${camSrc?`src="${camSrc}"`:""}  alt="Pet Feeder Camera"
+              <img class="cam-feed" ${camSrc?`src="${this.esc(camSrc)}"`:""}  alt="Pet Feeder Camera"
                    onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
               <div class="cam-err" style="${camSrc?"display:none":"display:flex"}">
                 <ha-icon icon="mdi:cctv-off"></ha-icon>
@@ -2556,7 +2574,7 @@ ha-card{background:transparent;border:0;box-shadow:none;overflow:visible;min-hei
 button{font:inherit;color:inherit;border:0;text-align:inherit;cursor:pointer;background:none}
 
 /* Shell — full viewport, no max-width */
-.dash{width:100%;height:100dvh;min-height:100vh;max-width:none;border-radius:0;display:flex;flex-direction:column;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",system-ui,sans-serif;position:relative;background:#060818;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.dash{width:100%;height:100dvh;min-height:100vh;max-width:none;border-radius:0;display:flex;flex-direction:column;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display",system-ui,sans-serif;position:relative;background:#060818;overflow:hidden}
 .bg{position:fixed;top:-4vh;right:-4vw;bottom:-4vh;left:-4vw;pointer-events:none;transform:scale(1.02);transform-origin:center center;will-change:transform}
 .bg.night{background:radial-gradient(ellipse 80% 60% at 15% 85%,rgba(0,180,255,.42),transparent 55%),radial-gradient(ellipse 60% 50% at 80% 10%,rgba(130,60,255,.38),transparent 55%),radial-gradient(ellipse 50% 40% at 50% 50%,rgba(30,10,80,.8),transparent 70%),linear-gradient(160deg,#06091c 0%,#0b0630 40%,#050c1e 100%)}
 .bg.night::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse 30% 20% at 10% 70%,rgba(0,220,255,.22),transparent 50%)}
@@ -2567,14 +2585,14 @@ button{font:inherit;color:inherit;border:0;text-align:inherit;cursor:pointer;bac
 /* Glass */
 .gl{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.13);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border-radius:14px}
 .glsm{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-radius:10px}
-.slbl{font-size:11px;font-weight:800;color:rgba(255,255,255,.44);letter-spacing:1.1px;text-transform:uppercase;margin-bottom:6px}
+.slbl{font-size:11px;font-weight:800;color:rgba(255,255,255,.62);letter-spacing:1.1px;text-transform:uppercase;margin-bottom:6px}
 .block{padding:9px}
 
 /* Topbar */
 .topbar{display:flex;align-items:flex-end;justify-content:space-between;padding:max(20px,calc(env(safe-area-inset-top) - 2px)) 14px 4px;z-index:50;isolation:isolate;flex-shrink:0;min-height:56px}
 .greeting-wrap{display:flex;align-items:flex-end;min-height:34px;padding-bottom:2px}
 .home-lbl{font-size:24px;font-weight:800;color:rgba(255,255,255,.68);letter-spacing:1.2px;text-transform:uppercase;line-height:1}
-.home-sub{font-size:11px;color:rgba(255,255,255,.38);margin-top:0}
+.home-sub{font-size:11px;color:rgba(255,255,255,.62);margin-top:0}
 .tabs-right{display:flex;align-items:center;gap:9px;margin-left:auto;padding-left:10px;flex-shrink:0}
 .clock-wrap{text-align:right;min-width:90px}
 .clk-time{font-size:38px;font-weight:200;color:rgba(255,255,255,.94);letter-spacing:-1.5px;line-height:.92}
@@ -2597,7 +2615,8 @@ button{font:inherit;color:inherit;border:0;text-align:inherit;cursor:pointer;bac
 /* Page layout */
 .page{display:none;flex:0 0 auto;min-height:calc(100dvh - 78px);padding:8px 8px max(58px, env(safe-area-inset-bottom));flex-direction:column;overflow:visible;scrollbar-width:none;-webkit-overflow-scrolling:touch;scroll-padding-bottom:58px}
 .page::-webkit-scrollbar{display:none}
-.page.active{display:flex}
+.page.active{display:flex;flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.page>*{flex-shrink:0}
 .page-ov{gap:5px}
 .ov-main{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .g2{display:grid;grid-template-columns:1fr 1fr;gap:6px;width:100%}
@@ -2609,10 +2628,10 @@ button{font:inherit;color:inherit;border:0;text-align:inherit;cursor:pointer;bac
 .agenda-item{display:grid;grid-template-columns:82px 1fr;gap:9px;align-items:center;padding:9px;border-radius:12px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.09)}
 .agenda-time{display:flex;flex-direction:column;gap:2px;align-items:flex-start}
 .agenda-time b{font-size:16px;color:rgba(255,255,255,.94);line-height:1}
-.agenda-time span{font-size:9px;color:rgba(167,139,250,.88);text-transform:uppercase;letter-spacing:.55px;font-weight:800;white-space:nowrap}
+.agenda-time span{font-size:11px;color:rgba(167,139,250,.88);text-transform:uppercase;letter-spacing:.55px;font-weight:800;white-space:nowrap}
 .agenda-main{min-width:0}
 .agenda-main b{display:block;font-size:14px;color:rgba(255,255,255,.88);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.agenda-main span{display:block;font-size:10px;color:rgba(255,255,255,.38);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
+.agenda-main span{display:block;font-size:11px;color:rgba(255,255,255,.62);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
 .personal-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
 .personal-metrics.stocks{grid-template-columns:1fr}
 .personal-metric{display:flex;align-items:center;gap:10px;min-height:66px;padding:10px;border-radius:12px;background:linear-gradient(135deg,rgba(255,255,255,.075),rgba(255,255,255,.035));border:1px solid rgba(255,255,255,.09)}
@@ -2621,61 +2640,47 @@ button{font:inherit;color:inherit;border:0;text-align:inherit;cursor:pointer;bac
 .personal-metric.m2 ha-icon{color:#60a5fa;filter:drop-shadow(0 0 9px rgba(96,165,250,.35))}
 .personal-metric.m3 ha-icon{color:#fbbf24;filter:drop-shadow(0 0 9px rgba(251,191,36,.30))}
 .personal-metric b{display:block;font-size:19px;color:rgba(255,255,255,.94);letter-spacing:-.4px;line-height:1.05}
-.personal-metric small{font-size:10px;color:rgba(255,255,255,.46);font-weight:600;letter-spacing:0}
-.personal-metric span{display:block;font-size:9px;color:rgba(255,255,255,.42);margin-top:3px;text-transform:uppercase;letter-spacing:.35px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.personal-metric small{font-size:11px;color:rgba(255,255,255,.62);font-weight:600;letter-spacing:0}
+.personal-metric span{display:block;font-size:11px;color:rgba(255,255,255,.62);margin-top:3px;text-transform:uppercase;letter-spacing:.35px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .personal-empty{min-height:190px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;text-align:center;padding:20px;border-radius:12px;background:rgba(255,255,255,.04);border:1px dashed rgba(255,255,255,.12)}
 .personal-empty.compact{min-height:116px}
 .personal-empty ha-icon{--mdc-icon-size:34px;color:rgba(167,139,250,.72)}
 .personal-empty b{font-size:15px;color:rgba(255,255,255,.82)}
-.personal-empty span{max-width:360px;font-size:11px;line-height:1.45;color:rgba(255,255,255,.45)}
+.personal-empty span{max-width:360px;font-size:11px;line-height:1.45;color:rgba(255,255,255,.62)}
 
-/* World Cup */
-.wc-card{padding:10px}
-.wc-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px}
-.wc-title{font-size:22px;font-weight:800;color:rgba(255,255,255,.94);letter-spacing:-.5px;line-height:1.05}
-.wc-sub{font-size:11px;color:rgba(255,255,255,.46);margin-top:3px}
-.wc-refresh{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12)!important}
-.wc-refresh ha-icon{--mdc-icon-size:15px;color:rgba(255,255,255,.68)}
-.wc-featured{display:flex;flex-direction:column;gap:10px}
-.wc-scoreline{display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:center;padding:12px;border-radius:14px;background:linear-gradient(145deg,rgba(255,255,255,.085),rgba(255,255,255,.035));border:1px solid rgba(255,255,255,.08)}
-.wc-team{display:flex;align-items:center;gap:9px;min-width:0}
-.wc-team.right{justify-content:flex-end;text-align:right}
-.wc-logo{width:42px;height:42px;border-radius:50%;object-fit:contain;background:rgba(255,255,255,.96);padding:3px;flex-shrink:0}
-.wc-logo.ph{display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;color:#111827}
-.wc-team-name{font-size:15px;font-weight:700;color:rgba(255,255,255,.92);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wc-score-mid{text-align:center}
-.wc-score{font-size:38px;font-weight:900;letter-spacing:-1.6px;line-height:1;color:rgba(255,255,255,.97)}
-.wc-score span{font-size:24px;color:rgba(255,255,255,.36);margin:0 4px}
-.wc-status{display:inline-flex;align-items:center;justify-content:center;margin-top:5px;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.10);font-size:10px;font-weight:800;color:rgba(255,255,255,.68);text-transform:uppercase;letter-spacing:.45px}
-.wc-status.live{background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.26);color:#fecaca}
-.wc-meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
-.wc-meta div,.wc-stat{padding:8px 9px;border-radius:11px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08)}
-.wc-meta b{display:block;font-size:14px;color:rgba(255,255,255,.90);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wc-meta span{display:block;margin-top:3px;font-size:9px;color:rgba(255,255,255,.40);text-transform:uppercase;letter-spacing:.42px}
-.wc-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
-.wc-stat{display:flex;align-items:center;gap:8px}
-.wc-stat ha-icon{--mdc-icon-size:18px;color:#a78bfa;flex-shrink:0}
-.wc-stat b{display:flex;align-items:baseline;justify-content:space-between;gap:8px;width:100%;font-size:18px;color:rgba(255,255,255,.92)}
-.wc-stat span{font-size:9px;font-weight:700;color:rgba(255,255,255,.42);text-transform:uppercase;letter-spacing:.42px}
-.wc-empty-note{padding:9px 10px;border-radius:11px;background:rgba(255,255,255,.04);border:1px dashed rgba(255,255,255,.10);font-size:11px;line-height:1.45;color:rgba(255,255,255,.48)}
-.wc-match-list{display:flex;flex-direction:column;gap:6px}
-.wc-row{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;padding:9px 10px;border-radius:12px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08)}
-.wc-row.live{background:rgba(239,68,68,.08);border-color:rgba(239,68,68,.18)}
-.wc-row-teams{min-width:0}
-.wc-row-team{font-size:13px;font-weight:700;color:rgba(255,255,255,.86);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wc-row-team + .wc-row-team{margin-top:3px;color:rgba(255,255,255,.62)}
-.wc-row-score{text-align:right}
-.wc-row-score b{display:block;font-size:17px;color:rgba(255,255,255,.94);line-height:1}
-.wc-row-score span{display:block;margin-top:3px;font-size:10px;color:rgba(255,255,255,.44)}
-.wc-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.wc-group{padding:9px;border-radius:12px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.08)}
-.wc-group-name{font-size:12px;font-weight:800;color:rgba(255,255,255,.86);letter-spacing:.3px;margin-bottom:7px}
-.wc-table{display:flex;flex-direction:column;gap:3px}
-.wc-table-head,.wc-table-row{display:grid;grid-template-columns:minmax(0,1fr) 26px 34px 28px;gap:8px;align-items:center}
-.wc-table-head{font-size:8px;font-weight:900;color:rgba(255,255,255,.38);text-transform:uppercase;letter-spacing:.55px;padding:0 2px 3px}
-.wc-table-row{padding:6px 8px;border-radius:9px;background:rgba(255,255,255,.045);font-size:11px;color:rgba(255,255,255,.72)}
-.wc-table-row .team{font-weight:700;color:rgba(255,255,255,.9);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wc-table-row .pts{font-weight:900;color:#fbbf24}
+/* Decisions */
+.tab-badge{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#f87171;color:#fff;font-size:11px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;line-height:1}
+.dec-card{display:flex;flex-direction:column;gap:8px}
+.dec-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.dec-count{font-size:11px;font-weight:800;padding:3px 9px;border-radius:9px;background:rgba(52,211,153,.14);border:1px solid rgba(52,211,153,.28);color:#a7f3d0}
+.dec-count.has{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.34);color:#fecaca}
+.dec-flash{padding:8px 10px;border-radius:10px;background:rgba(52,211,153,.12);border:1px solid rgba(52,211,153,.26);font-size:12px;color:#d1fae5}
+.dec-flash.warn{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.28);color:#fecaca}
+.dec-item{display:flex;flex-direction:column;gap:7px;padding:12px;border-radius:14px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12)}
+.dec-item.busy{opacity:.55}
+.dec-meta{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;color:rgba(255,255,255,.62)}
+.dec-ref{padding:1px 7px;border-radius:7px;background:rgba(255,255,255,.08);letter-spacing:.2px}
+.dec-title{font-size:16px;font-weight:700;line-height:1.3;color:rgba(255,255,255,.96)}
+.dec-rec{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:#fde68a}
+.dec-rec ha-icon{--mdc-icon-size:15px}
+.dec-detail{max-height:150px;overflow-y:auto;white-space:pre-wrap;font-size:12px;line-height:1.5;color:rgba(255,255,255,.76);padding:9px 10px;border-radius:10px;background:rgba(0,0,0,.16);-webkit-overflow-scrolling:touch}
+.dec-note{font-size:12px;color:rgba(255,255,255,.62);padding:8px 10px;border-radius:10px;border:1px dashed rgba(255,255,255,.16)}
+.dec-actions{display:flex;flex-wrap:wrap;gap:7px}
+.dec-btn{min-height:44px;padding:10px 16px;border-radius:12px;font-size:14px;font-weight:700;display:inline-flex;align-items:center;gap:7px;color:rgba(255,255,255,.92);background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.16)!important}
+.dec-btn ha-icon{--mdc-icon-size:17px}
+.dec-btn.yes{background:rgba(52,211,153,.2);border-color:rgba(52,211,153,.42)!important;color:#d1fae5}
+.dec-btn.no{background:rgba(248,113,113,.18);border-color:rgba(248,113,113,.4)!important;color:#fecaca}
+.dec-btn.ghost{background:transparent}
+.dec-btn:disabled{opacity:.5}
+.dec-comment{display:flex;gap:7px;align-items:stretch}
+.dec-comment textarea{flex:1;min-height:44px;resize:vertical;font:inherit;font-size:14px;color:#fff;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:10px 12px;outline:none}
+.dec-comment textarea:focus{border-color:rgba(167,139,250,.7)}
+.dec-comment textarea::placeholder{color:rgba(255,255,255,.45)}
+/* Tesla lock */
+.tc-tags{display:flex;align-items:center;gap:6px}
+.tag-lock{display:inline-flex;align-items:center;gap:5px;text-transform:none}
+.tag-lock ha-icon{--mdc-icon-size:13px}
+.tag-lock.warn{min-height:32px;color:#fecaca;background:rgba(248,113,113,.18);border:1px solid rgba(248,113,113,.4)!important;font-weight:700}
 
 /* Press/active */
 button{transition:transform .08s ease,filter .08s ease,box-shadow .1s}
@@ -2692,7 +2697,7 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .room{padding:7px 4px 6px;transition:all .18s,transform .08s;position:relative;border-radius:11px;text-align:center;min-height:61px}
 .room:hover{background:rgba(255,255,255,.09)}
 .room.on{background:rgba(255,255,255,.11);border-color:rgba(200,180,255,.22)}
-.ri{--mdc-icon-size:19px;color:rgba(255,255,255,.46);margin:0 auto 3px;display:block;transition:color .18s}
+.ri{--mdc-icon-size:19px;color:rgba(255,255,255,.62);margin:0 auto 3px;display:block;transition:color .18s}
 .room.on .ri{color:rgba(225,215,255,.98)}
 .rn{font-size:11px;font-weight:800;color:rgba(255,255,255,.58);line-height:1.15}
 .room.on .rn{color:rgba(255,255,255,.94)}
@@ -2709,7 +2714,7 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .aq-col{justify-content:center;padding-top:4px}
 .cv{font-size:28px;font-weight:300;color:rgba(255,255,255,.98);letter-spacing:-0.8px;line-height:1}
 .cu{font-size:12px;color:rgba(255,255,255,.55)}
-.cl{font-size:10px;color:rgba(255,255,255,.46);text-transform:uppercase;letter-spacing:.5px;margin-top:2px;white-space:nowrap}
+.cl{font-size:11px;color:rgba(255,255,255,.62);text-transform:uppercase;letter-spacing:.5px;margin-top:2px;white-space:nowrap}
 .spark-wrap{width:100%;height:25px;margin-top:4px;overflow:hidden}
 .spark{width:100%;height:25px;display:block}
 .spark-empty{width:100%;height:25px;border-bottom:1px solid rgba(255,255,255,.06)}
@@ -2731,7 +2736,7 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .theme-day .tc-top{background:linear-gradient(180deg,rgba(255,255,255,.05),transparent)}
 .tc-brand{display:flex;align-items:center;gap:8px}
 .tc-name{font-size:21px;font-weight:800;color:rgba(255,255,255,.94);letter-spacing:-.4px}
-.tc-sub{font-size:11px;color:rgba(255,255,255,.44);letter-spacing:.8px;text-transform:uppercase;margin-top:0}
+.tc-sub{font-size:11px;color:rgba(255,255,255,.62);letter-spacing:.8px;text-transform:uppercase;margin-top:0}
 .tc-img-wrap{width:100%;height:120px;position:relative;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden}
 .theme-day .tc-img-wrap{background:linear-gradient(180deg,rgba(255,255,255,.03),rgba(255,255,255,0))}
 .tc-glow{position:absolute;bottom:0;left:0;right:0;height:50px;background:radial-gradient(ellipse 90% 100% at 50% 100%,rgba(60,90,220,.2),transparent 70%);pointer-events:none}
@@ -2757,11 +2762,11 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .tc-charge.charging .tc-charge-title ha-icon{color:#34d399;filter:drop-shadow(0 0 8px rgba(52,211,153,.65))}
 .tc-charge.plugged .tc-charge-title ha-icon{color:#60a5fa}
 .tc-charge-title span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tc-charge-time{font-size:10px;color:rgba(255,255,255,.48);font-weight:700;white-space:nowrap}
+.tc-charge-time{font-size:11px;color:rgba(255,255,255,.62);font-weight:700;white-space:nowrap}
 .tc-charge-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px}
 .tc-charge-grid div{min-width:0;border-radius:8px;background:rgba(255,255,255,.045);padding:5px 7px}
 .tc-charge-grid b{display:block;font-size:15px;color:rgba(255,255,255,.9);line-height:1.05;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tc-charge-grid span{display:block;margin-top:2px;font-size:8px;letter-spacing:.45px;text-transform:uppercase;color:rgba(255,255,255,.38)}
+.tc-charge-grid span{display:block;margin-top:2px;font-size:11px;letter-spacing:.45px;text-transform:uppercase;color:rgba(255,255,255,.62)}
 .tc-charge-track{position:absolute;left:0;right:0;bottom:0;height:2px;overflow:hidden;background:rgba(255,255,255,.06)}
 .tc-charge-track span{position:absolute;top:0;bottom:0;width:32%;border-radius:2px;background:linear-gradient(90deg,transparent,rgba(52,211,153,.85),transparent);opacity:0}
 .tc-charge.charging .tc-charge-track span{opacity:1;animation:charge-track 3s linear infinite;animation-delay:var(--charge-phase)}
@@ -2773,15 +2778,15 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .tc-clim-icon.heating{color:#fb923c;filter:drop-shadow(0 0 8px rgba(251,146,60,.55))}
 .tc-clim-icon.cooling{color:#60a5fa;filter:drop-shadow(0 0 8px rgba(96,165,250,.55))}
 .tc-clim-icon.climate{color:#34d399;filter:drop-shadow(0 0 8px rgba(52,211,153,.45))}
-.tc-clim-lbl{font-size:11px;color:rgba(255,255,255,.48);text-transform:uppercase;letter-spacing:.5px}
+.tc-clim-lbl{font-size:11px;color:rgba(255,255,255,.62);text-transform:uppercase;letter-spacing:.5px}
 .tc-clim-val{font-size:15px;font-weight:700;color:rgba(255,255,255,.74);margin-top:0}
 .tc-clim-val.climon{color:#34d399}
 .tc-clim-val.heating{color:#fdba74}
 .tc-clim-val.cooling{color:#93c5fd}
 .tc-notice{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 10px 8px;padding:8px 9px;border-radius:10px;background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.26);color:rgba(255,255,255,.86)}
-.tc-notice b{display:block;font-size:10px;color:#fecaca;letter-spacing:.2px}
-.tc-notice span{display:block;font-size:9px;color:rgba(255,255,255,.62);line-height:1.35;margin-top:1px}
-.tc-notice-action{flex-shrink:0;padding:5px 8px;border-radius:8px;background:rgba(52,211,153,.16);border:1px solid rgba(52,211,153,.32)!important;color:rgba(167,243,208,.95);font-size:9px;font-weight:800}
+.tc-notice b{display:block;font-size:11px;color:#fecaca;letter-spacing:.2px}
+.tc-notice span{display:block;font-size:11px;color:rgba(255,255,255,.62);line-height:1.35;margin-top:1px}
+.tc-notice-action{flex-shrink:0;padding:5px 8px;border-radius:8px;background:rgba(52,211,153,.16);border:1px solid rgba(52,211,153,.32)!important;color:rgba(167,243,208,.95);font-size:11px;font-weight:800}
 .tc-temp-ctrl{display:flex;align-items:center;gap:9px}
 .tc-tbtn{width:32px;height:32px;border-radius:50%;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.18)!important;display:flex;align-items:center;justify-content:center;font-size:21px;line-height:1;color:rgba(255,255,255,.86);transition:all .15s;flex-shrink:0}
 .tc-tbtn:hover{background:rgba(255,255,255,.17)}
@@ -2834,31 +2839,31 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .wx-hero-left{display:flex;align-items:center;gap:11px;flex-shrink:0}
 .wx-ico-big{--mdc-icon-size:54px;transition:color .4s}
 .wx-tmp-big{font-size:46px;font-weight:100;color:rgba(255,255,255,.96);letter-spacing:-2.5px;line-height:1}
-.wx-tmp-big span{font-size:18px;color:rgba(255,255,255,.45);font-weight:300}
+.wx-tmp-big span{font-size:18px;color:rgba(255,255,255,.62);font-weight:300}
 .wx-cond-big{font-size:12px;color:rgba(255,255,255,.55);margin-top:2px;text-transform:capitalize;letter-spacing:.4px}
 .wx-details{display:flex;gap:6px;flex-wrap:wrap;flex:1}
 .wx-det{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:55px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:6px 9px;flex:1}
 .wx-det ha-icon{--mdc-icon-size:17px;color:rgba(255,255,255,.55)}
 .wx-det-val{font-size:18px;font-weight:700;color:rgba(255,255,255,.9)}
-.wx-det-lbl{font-size:10px;color:rgba(255,255,255,.43);text-transform:uppercase;letter-spacing:.4px;text-align:center}
+.wx-det-lbl{font-size:11px;color:rgba(255,255,255,.62);text-transform:uppercase;letter-spacing:.4px;text-align:center}
 .wx-sep{height:1px;background:rgba(255,255,255,.1);margin:7px 0}
 .wx-forecast{display:block}
-.wx-nof{display:flex;align-items:center;justify-content:center;gap:10px;color:rgba(255,255,255,.28);font-size:10px;padding:10px;text-align:center}
-.wx-retry{display:flex;align-items:center;gap:4px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14)!important;border-radius:8px;padding:4px 9px;font-size:9px;font-weight:700;color:rgba(255,255,255,.55);cursor:pointer;transition:all .15s}
+.wx-nof{display:flex;align-items:center;justify-content:center;gap:10px;color:rgba(255,255,255,.62);font-size:11px;padding:10px;text-align:center}
+.wx-retry{display:flex;align-items:center;gap:4px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14)!important;border-radius:8px;padding:4px 9px;font-size:11px;font-weight:700;color:rgba(255,255,255,.55);cursor:pointer;transition:all .15s}
 .wx-retry:hover{background:rgba(255,255,255,.13)}
 .wx-retry ha-icon{--mdc-icon-size:11px}
 .wx-day{text-align:center;padding:6px 4px}
-.wxdn{font-size:10px;color:rgba(255,255,255,.5);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px}
+.wxdn{font-size:11px;color:rgba(255,255,255,.5);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px}
 .wxdi{--mdc-icon-size:21px;margin-bottom:3px;display:block;transition:color .3s}
 .wxdh{font-size:16px;font-weight:700;color:rgba(255,255,255,.88)}
-.wxdl{font-size:12px;color:rgba(255,255,255,.47);margin-top:1px}
-.wx-precip{font-size:10px;color:rgba(96,165,250,.8);margin-top:2px;font-weight:700}
+.wxdl{font-size:12px;color:rgba(255,255,255,.62);margin-top:1px}
+.wx-precip{font-size:11px;color:rgba(96,165,250,.8);margin-top:2px;font-weight:700}
 .wx-graph{position:relative;height:130px;border-radius:11px;overflow:hidden;background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.025));border:1px solid rgba(255,255,255,.075);padding-top:30px}
 .wxg-days{position:absolute;left:0;right:0;top:7px;height:26px;z-index:4}
 .wxg-day{position:absolute;top:0;transform:translateX(-50%);display:flex;align-items:center;gap:5px;min-width:62px;justify-content:center;white-space:nowrap}
-.wxg-label{font-size:9px;color:rgba(255,255,255,.52);text-transform:uppercase;letter-spacing:.45px;font-weight:800}
+.wxg-label{font-size:11px;color:rgba(255,255,255,.52);text-transform:uppercase;letter-spacing:.45px;font-weight:800}
 .wxg-icon{--mdc-icon-size:17px;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35))}
-.wxg-rain{font-size:9px;color:rgba(96,165,250,.88);font-weight:800}
+.wxg-rain{font-size:11px;color:rgba(96,165,250,.88);font-weight:800}
 .wxg-svg{position:absolute;left:0;right:0;top:34px;width:100%;height:76px;display:block;overflow:visible}
 .wx-dot{position:absolute;z-index:4;transform:translate(-50%,-50%);border-radius:50%;pointer-events:none;box-shadow:0 1px 5px rgba(0,0,0,.45)}
 .wx-dot.hi{width:8px;height:8px;background:rgba(255,255,255,.92);border:1px solid rgba(5,8,24,.45)}
@@ -2885,11 +2890,11 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .sp-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .sp-track{font-size:16px;font-weight:800;color:rgba(255,255,255,.94);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.15}
 .sp-artist{font-size:12px;color:rgba(255,255,255,.62);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.sp-album{font-size:10px;color:rgba(255,255,255,.38);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sp-album{font-size:11px;color:rgba(255,255,255,.62);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sp-prog-wrap{margin-top:4px}
 .sp-prog-bar{height:3px;border-radius:3px;background:rgba(255,255,255,.12);overflow:hidden}
 .sp-prog-fill{height:100%;border-radius:3px;background:#1DB954;transition:width .5s linear}
-.sp-times{display:flex;justify-content:space-between;font-size:10px;color:rgba(255,255,255,.38);margin-top:1px}
+.sp-times{display:flex;justify-content:space-between;font-size:11px;color:rgba(255,255,255,.62);margin-top:1px}
 .sp-ctrl-row{display:flex;align-items:center;gap:5px;margin-top:3px}
 .sp-btn{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.1)!important;border-radius:8px;padding:5px 8px;display:flex;align-items:center;justify-content:center;transition:all .15s,transform .08s}
 .sp-btn:hover{background:rgba(255,255,255,.14)}
@@ -2899,12 +2904,12 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .sp-play ha-icon{--mdc-icon-size:16px;color:#1DB954}
 .sp-sm ha-icon{--mdc-icon-size:12px}
 .sp-vol-group{display:flex;align-items:center;gap:3px;margin-left:auto}
-.sp-vol-lbl{font-size:9px;color:rgba(255,255,255,.42);min-width:26px;text-align:center}
+.sp-vol-lbl{font-size:11px;color:rgba(255,255,255,.62);min-width:26px;text-align:center}
 
 /* Spotify device strip */
 .sp-devices{display:flex;gap:8px;margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,.07)}
-.sp-device{display:flex;align-items:center;gap:4px;flex:1;font-size:11px;color:rgba(255,255,255,.42);overflow:hidden}
-.sp-device ha-icon{flex-shrink:0;color:rgba(255,255,255,.35);transition:color .2s}
+.sp-device{display:flex;align-items:center;gap:4px;flex:1;font-size:11px;color:rgba(255,255,255,.62);overflow:hidden}
+.sp-device ha-icon{flex-shrink:0;color:rgba(255,255,255,.62);transition:color .2s}
 .sp-device.on ha-icon{color:rgba(200,185,255,.8)}
 .sp-device span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .2s}
 .sp-device.on span{color:rgba(200,185,255,.8)}
@@ -2917,12 +2922,12 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .pulse-item{min-width:0;border-radius:10px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.08);padding:7px 6px;text-align:center}
 .pulse-item ha-icon{--mdc-icon-size:17px;color:rgba(255,255,255,.5);margin-bottom:3px}
 .pulse-item b{display:block;font-size:16px;line-height:1;color:rgba(255,255,255,.92);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pulse-item span{display:block;margin-top:3px;font-size:8px;text-transform:uppercase;letter-spacing:.35px;color:rgba(255,255,255,.38);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pulse-item span{display:block;margin-top:3px;font-size:11px;text-transform:uppercase;letter-spacing:.35px;color:rgba(255,255,255,.62);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* Room pages */
 .rp-hero{padding:12px}
 .rp-title{font-size:18px;font-weight:200;color:rgba(255,255,255,.85);margin-bottom:2px;letter-spacing:-.5px}
-.rp-sub{font-size:9px;color:rgba(255,255,255,.25)}
+.rp-sub{font-size:11px;color:rgba(255,255,255,.62)}
 .big-toggle{width:100%;display:flex;align-items:center;justify-content:space-between;margin-top:9px;padding:10px 12px;border-radius:12px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.09)!important;transition:all .18s,transform .08s}
 .big-toggle:hover{background:rgba(255,255,255,.09)}
 .big-toggle.on{background:rgba(167,139,250,.13);border-color:rgba(167,139,250,.3)!important;box-shadow:0 0 14px rgba(167,139,250,.16)}
@@ -2945,7 +2950,7 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .light-item.on .li-ico{color:rgba(220,210,255,.94)}
 .li-name{font-size:11px;font-weight:700;color:rgba(255,255,255,.72);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left}
 .light-item.on .li-name{color:rgba(255,255,255,.94)}
-.li-sub{font-size:8px;color:rgba(255,255,255,.4);margin-top:1px;text-align:left}
+.li-sub{font-size:11px;color:rgba(255,255,255,.62);margin-top:1px;text-align:left}
 .lisw{width:28px;height:15px;border-radius:8px;background:rgba(255,255,255,.1);position:relative;flex-shrink:0;transition:background .2s}
 .lisw::after{content:"";position:absolute;top:2.5px;left:2.5px;width:10px;height:10px;border-radius:50%;background:rgba(255,255,255,.35);transition:all .2s}
 .light-item.on .lisw{background:#7c3aed}
@@ -2956,7 +2961,7 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .li-slider::-moz-range-thumb{width:15px;height:15px;border-radius:50%;background:rgba(200,185,255,.92);cursor:pointer;border:0}
 .li-color-wrap{padding:0 11px 9px}
 .room-palette{margin-top:9px;padding-top:8px;border-top:1px solid rgba(255,255,255,.07);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.rp-palette-label{font-size:9px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:rgba(255,255,255,.34)}
+.rp-palette-label{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:rgba(255,255,255,.62)}
 .room-bright{display:flex;align-items:center;gap:8px;min-width:220px;flex:1}
 .room-colors{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .room-slider{-webkit-appearance:none;appearance:none;flex:1;height:4px;border-radius:4px;background:linear-gradient(90deg,rgba(167,139,250,.85),rgba(255,255,255,.16));outline:none;cursor:pointer}
@@ -2974,22 +2979,22 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 
 /* Energy section */
 .en-section{padding:9px}
-.en-nodata{display:flex;align-items:center;gap:7px;color:rgba(255,255,255,.42);font-size:11px;padding:2px 0 0;line-height:1.35}
+.en-nodata{display:flex;align-items:center;gap:7px;color:rgba(255,255,255,.62);font-size:11px;padding:2px 0 0;line-height:1.35}
 .en-title-row{display:flex;align-items:center;justify-content:space-between}
-.en-price{font-size:10px;color:rgba(255,255,255,.46);font-weight:800}
+.en-price{font-size:11px;color:rgba(255,255,255,.62);font-weight:800}
 .en-metrics{display:grid;grid-template-columns:1.35fr 1fr;gap:5px;margin-bottom:5px}
 .en-pill{min-width:0;padding:7px 8px;border-radius:10px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.08)}
 .en-pill b{display:block;font-size:20px;line-height:1.05;font-weight:700;color:rgba(255,255,255,.94);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .en-pill.live b{font-size:34px;font-weight:600;letter-spacing:-1.4px}
 .en-pill.total b{font-size:20px}
 .en-pill em{font-style:normal;font-size:16px;color:rgba(255,255,255,.72);margin-left:7px}
-.en-pill small{font-size:10px;color:rgba(255,255,255,.48);font-weight:500}
-.en-pill span{display:block;font-size:9px;color:rgba(255,255,255,.42);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.en-pill small{font-size:11px;color:rgba(255,255,255,.62);font-weight:500}
+.en-pill span{display:block;font-size:11px;color:rgba(255,255,255,.62);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .en-live-spark{height:22px;margin-top:0;margin-bottom:5px}
 .en-live-spark .spark{height:22px}
-.en-unit{font-size:12px;color:rgba(255,255,255,.47);font-weight:400}
+.en-unit{font-size:12px;color:rgba(255,255,255,.62);font-weight:400}
 .en-tabs{display:flex;gap:4px;margin-bottom:6px}
-.en-tab{flex:1;padding:4px 2px;border-radius:8px;font-size:9px;font-weight:700;color:rgba(255,255,255,.4);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07)!important;transition:all .15s;text-transform:capitalize;text-align:center;cursor:pointer}
+.en-tab{flex:1;padding:4px 2px;border-radius:8px;font-size:11px;font-weight:700;color:rgba(255,255,255,.62);background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07)!important;transition:all .15s;text-transform:capitalize;text-align:center;cursor:pointer}
 .en-tab:hover{background:rgba(255,255,255,.09);color:rgba(255,255,255,.65)}
 .en-tab.active{background:rgba(167,139,250,.18);border-color:rgba(167,139,250,.35)!important;color:rgba(200,185,255,.92)}
 .en-tab.loading{position:relative;color:rgba(255,255,255,.72)}
@@ -2998,47 +3003,48 @@ button.is-pressed{transform:scale(.93)!important;filter:brightness(1.2)}
 .en-bar-stack{height:62px;display:flex;flex-direction:column;gap:3px}
 .en-svg{width:100%;height:48px;display:block}
 .en-axis{display:flex;width:100%;height:11px;align-items:flex-start;overflow:hidden}
-.en-axis span{flex:1;min-width:0;text-align:center;font-size:9px;line-height:1;color:rgba(255,255,255,.52);font-weight:700;letter-spacing:0;white-space:nowrap}
-.en-foot{display:flex;justify-content:space-between;margin-top:3px;font-size:9px;color:rgba(255,255,255,.38)}
-.en-loading{height:62px;display:flex;align-items:center;justify-content:center;font-size:11px;color:rgba(255,255,255,.28)}
+.en-axis span{flex:1;min-width:0;text-align:center;font-size:11px;line-height:1;color:rgba(255,255,255,.52);font-weight:700;letter-spacing:0;white-space:nowrap}
+.en-foot{display:flex;justify-content:space-between;margin-top:3px;font-size:11px;color:rgba(255,255,255,.62)}
+.en-loading{height:62px;display:flex;align-items:center;justify-content:center;font-size:11px;color:rgba(255,255,255,.62)}
 
 /* Network */
 .net-card{position:relative;overflow:hidden}
 .net-head{display:flex;justify-content:flex-end;margin-top:-22px;margin-bottom:6px}
-.net-status{display:flex;align-items:center;gap:5px;font-size:9px;font-weight:800;color:rgba(255,255,255,.42);text-transform:uppercase;letter-spacing:.4px}
+.net-status{display:flex;align-items:center;gap:5px;font-size:11px;font-weight:800;color:rgba(255,255,255,.62);text-transform:uppercase;letter-spacing:.4px}
 .net-status span{width:7px;height:7px;border-radius:50%;background:#f87171;box-shadow:0 0 8px rgba(248,113,113,.6)}
 .net-status.on span{background:#34d399;box-shadow:0 0 8px rgba(52,211,153,.65)}
 .net-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .net-metric{padding:8px;border-radius:11px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.08);min-width:0}
 .net-metric ha-icon{--mdc-icon-size:17px;color:rgba(255,255,255,.55);float:right}
 .net-metric b{display:block;font-size:20px;color:rgba(255,255,255,.92);line-height:1.05}
-.net-metric span{display:block;font-size:9px;color:rgba(255,255,255,.42);text-transform:uppercase;letter-spacing:.5px;margin-top:2px}
+.net-metric span{display:block;font-size:11px;color:rgba(255,255,255,.62);text-transform:uppercase;letter-spacing:.5px;margin-top:2px}
 
 /* Scenes */
-.scene-item{width:100%;display:flex;align-items:center;justify-content:space-between;padding:8px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.07)!important;background:rgba(255,255,255,.04);transition:all .18s;margin-bottom:5px}
-.scene-item:hover{background:rgba(255,255,255,.07)}
-.sc-left{display:flex;align-items:center;gap:8px}
-.sc-ico{--mdc-icon-size:14px;color:rgba(255,255,255,.26)}
-.sc-name{font-size:10px;font-weight:500;color:rgba(255,255,255,.44)}
-.sc-sub{font-size:8px;color:rgba(255,255,255,.2);margin-top:1px}
-.chev{--mdc-icon-size:13px;color:rgba(255,255,255,.18)}
+.scene-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.scene-item{width:100%;min-height:44px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.12)!important;background:rgba(255,255,255,.07);transition:all .18s}
+.scene-item:hover{background:rgba(255,255,255,.11)}
+.scene-item.sc-off .sc-ico{color:rgba(255,255,255,.5)}
+.sc-left{display:flex;align-items:center;gap:9px;min-width:0}
+.sc-ico{--mdc-icon-size:18px;color:#fbbf24;flex-shrink:0}
+.sc-name{font-size:13px;font-weight:600;color:rgba(255,255,255,.9);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chev{--mdc-icon-size:16px;color:rgba(255,255,255,.62);flex-shrink:0}
 
 /* Toon / Camera */
 .pet-status{display:flex;align-items:center;gap:10px;margin-top:9px;padding:9px 11px;border-radius:11px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1)}
 .pet-status.on{background:rgba(167,139,250,.13);border-color:rgba(167,139,250,.28)}
 .pet-status ha-icon{--mdc-icon-size:22px;color:rgba(255,255,255,.68)}
 .pet-status b{display:block;font-size:11px;color:rgba(255,255,255,.88)}
-.pet-status span{display:block;font-size:9px;color:rgba(255,255,255,.5);margin-top:1px}
+.pet-status span{display:block;font-size:11px;color:rgba(255,255,255,.5);margin-top:1px}
 .cam-section{overflow:hidden}
 .slbl-row{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-.cam-btn{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12)!important;border-radius:8px;padding:5px 9px;display:flex;align-items:center;gap:4px;font-size:9px;color:rgba(255,255,255,.6);font-weight:700}
+.cam-btn{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12)!important;border-radius:8px;padding:5px 9px;display:flex;align-items:center;gap:4px;font-size:11px;color:rgba(255,255,255,.6);font-weight:700}
 .cam-btn ha-icon{--mdc-icon-size:13px;color:rgba(255,255,255,.5)}
 .cam-btn:hover{background:rgba(255,255,255,.12)}
 .cam-wrap{border-radius:10px;overflow:hidden;background:rgba(0,0,0,.4);min-height:170px;display:flex;align-items:center;justify-content:center}
 .cam-feed{width:100%;height:100%;min-height:170px;object-fit:cover;display:block;border-radius:10px}
-.cam-err{flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:24px;color:rgba(255,255,255,.3);font-size:10px;text-align:center;min-height:150px}
+.cam-err{flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:24px;color:rgba(255,255,255,.62);font-size:11px;text-align:center;min-height:150px}
 .cam-err ha-icon{--mdc-icon-size:28px}
-.cam-err small{font-size:8px;opacity:.7}
+.cam-err small{font-size:11px;opacity:.7}
 
 /* Responsive */
 @media(max-width:840px){
